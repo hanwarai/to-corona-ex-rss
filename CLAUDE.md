@@ -1,58 +1,37 @@
 # CLAUDE.md
 
-This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+コロナ EX（to-corona-ex.com）の無料エピソードを Atom フィードとして配信する GitHub Pages。
 
-## プロジェクト概要
+**このリポジトリは配信先の Pages だけを持つ。** フィードを生成するコード・`feed.csv`・テンプレート・テスト・依存はすべて [hanwarai/rss](https://github.com/hanwarai/rss) の `sites/to_corona_ex/` にある。購読 URL を変えずに生成側を 1 リポジトリへ集約するための構成。
 
-「To Corona Ex」漫画配信サービスの無料エピソードをAtom形式のRSSフィードとして生成・公開するツール。GitHub Actionsで12時間ごとに自動実行し、GitHub Pagesで配信する。
+出力 URL: `https://hanwarai.github.io/to-corona-ex-rss/{id}.xml`（`id` は数字列。14 桁と 15 桁が混在するので桁数では判定しない）
 
-公開URL: https://hanwarai.github.io/to-corona-ex-rss/
-生成された各フィード（`{id}.xml`）は Discord の `/feed subscribe` コマンドで購読される想定。
+## ワークフロー
 
-## コマンド
+**`publish-from-monorepo.yaml`** — 配信。main への push、12 時間ごとの schedule、`workflow_dispatch` で起動する。
 
-```bash
-# 依存関係のインストール
-uv sync --all-extras
+`hanwarai/rss` を checkout（自リポジトリは checkout しない）→ 公開中の `feeds/*.xml` を curl で seed → `uv run python -m sites.to_corona_ex` → `sites/to_corona_ex/feeds/` を Pages にデプロイ。
 
-# メインスクリプト実行（フィード生成）
-uv run main.py
-```
+- `hanwarai/rss` は public なので既定の `GITHUB_TOKEN` で checkout できる。**PAT は不要**
+- 読む `feed.csv` も `resolve-uv-version.sh` も rss 側。checkout でワークスペースが rss の内容に置き換わるため
+- seed は `feed.csv` の ID に限る。グロブで拾うと `feed.csv` から消した作品が復活する
+- seed が要る理由: checkout 直後の `feeds/` は空で、取得に失敗した作品は XML を書けずデプロイから落ちて 404 になる
+- 取得が全滅して index が空になる場合、`rsskit.render_index()` が `ValueError` で止める。build が落ちれば前回のデプロイが残る
+- 1 作品の HTTP エラーは作品単位で握る（旧 `gh-pages.yaml` は run ごと落ちていた）
+- scheduled run の失敗は `notify-failure` が `ci-failure` ラベルの Issue に起票する
 
-パッケージマネージャーは `uv`、Python バージョンは 3.13。
+**`ci.yaml`** — PR ゲート。actionlint と、二重波括弧が一重に潰れた式を弾く guard だけを回す。**ジョブ名 `check` を変えると branch protection の必須チェックが報告されず、PR が永久に pending になる**。
 
-実行すると `feeds/*.xml` と `feeds/index.html` が生成される。これらは `.gitignore` 対象（GitHub Actions のデプロイ時のみ生成・アップロードされる成果物）なのでコミット不要。
+**`dependabot-auto-merge.yaml`** — non-major の Dependabot PR に auto-merge を有効化する。`certifi` / `tzdata` は日付バージョニングで年をまたぐ更新が major に分類されるため例外。`pull_request_target` で動くので PR のコードは checkout も実行もしない。
 
-## アーキテクチャ
+## API キー
 
-**処理フロー**:
-1. `feed.csv` から漫画IDを読み込む
-2. To Corona Ex API (`api.to-corona-ex.com`) へHTTPリクエストを送信
-   - コミック情報: `/comics/{comic_id}`
-   - 無料エピソード一覧: `/episodes?comic_id=...&episode_status=free_viewing&limit=5&order=desc`
-3. `feedgenerator` ライブラリでAtomフィードを生成 → `feeds/{id}.xml`
-4. Jinja2で `templates/index.html` からWebインターフェース生成 → `feeds/index.html`
-5. GitHub Actionsが `feeds/` ディレクトリをGitHub Pagesへデプロイ
+`x-api-environment-key` は rss 側のソースに定数として置いてある。**secret にはしない。** サイトが全訪問者のブラウザから同じ値を送っている公開クライアントキーで、秘密ではないため secret 化しても守るものがない（2026-12-13 に実ブラウザで確認）。
 
-**主要ファイル**:
-- `main.py` — 全ロジックが集約された単一スクリプト
-- `feed.csv` — 対象漫画IDの一覧（行ごとに1つのID）
-- `templates/index.html` — Jinja2テンプレート（Bootstrap 5.3使用）
-- `.github/workflows/gh-pages.yaml` — 自動実行・デプロイワークフロー
+## Gotchas
 
-**依存ライブラリ**: `requests`（HTTP通信）、`feedgenerator`（Atom生成）、`jinja2`（テンプレート）
-
-## 自動化
-
-- `.github/workflows/gh-pages.yaml` — `main` への push と cron（`0 */12 * * *`, 12時間ごと）で `build` → `publish` を実行
-- `.github/workflows/ci.yaml` — `pull_request` で軽量チェック（`uv sync --locked` / `feed.csv` 検証 / `main.py` 構文 / import + テンプレートの smoke）。外部 API は叩かず数十秒で完走する
-- `.github/dependabot.yaml` — github-actions と uv 依存を週次更新（commit prefix `ci`）
-
-## 留意点
-
-- `main.py` の `x-api-environment-key` はクライアント側で利用される公開キー（秘密情報ではない）。API のリクエストヘッダとして必須。
-- `feed.csv` は末尾改行込みのプレーンテキスト。`csv.reader` が空行を拾うと API 呼び出しがエラーになるため、末尾空行は避ける。PR を出せば `ci.yaml` の `Validate feed.csv` が空行・非数値行を検出する。
-
-## 新しい漫画の追加
-
-`feed.csv` に漫画IDを1行追加するだけでフィードが自動生成される。
+- **`hanwarai/rss` への push ではこのワークフローは起動しない**。GitHub は他リポジトリの push をイベントにしないため、生成コードの修正が配信に出るのは最大 12 時間後の schedule 実行か手動 dispatch
+- **`GITHUB_TOKEN` 名義でマージされたコミットも起動しない**。`github-actions[bot]` が起こしたイベントは新しい run を作らないという GitHub の仕様。人間のトークンでマージした場合は通常どおり起動する
+- **`uses:` の行は各ワークフローファイルに重複させたまま**にする。dependabot の github-actions エコシステムは `.github/workflows/` とルートの `action.yml` しか走査しないため、composite action へ切り出すとバージョン追跡から外れる（dependabot-core#9788）
+- `publish-from-monorepo.yaml` を変更する PR は、その変更が動くかを PR 上で検証できない。マージ後に `workflow_dispatch` で 1 回回して確認する
+- `dependabot-auto-merge.yaml` は 2026-11-28 以降 `startup_failure` で起動していない。原因未特定
